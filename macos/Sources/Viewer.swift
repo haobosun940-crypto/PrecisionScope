@@ -2,7 +2,7 @@ import SwiftUI
 import Charts
 
 private let teal = Color(red: 0.04, green: 0.60, blue: 0.53)
-private func ink(_ format: String) -> Color {
+func ink(_ format: String) -> Color {
     switch format {
     case "e4m3fn": return teal
     case "bf16": return .indigo
@@ -33,18 +33,29 @@ struct Viewer: View {
             ToolbarItemGroup(placement: .navigation) {
                 Button { state.open() } label: { Label("打开报告", systemImage: "folder") }
                     .keyboardShortcut("o").help("打开 report.json")
-                Button { state.load(state.bundled) } label: { Label("内置示例", systemImage: "book.pages") }
-                    .help("返回内置示例")
+                Menu {
+                    Button("四层 MoE · 合成分类") { state.load(state.bundled) }
+                    Button("SmolLM2-135M · 预训练模型") { state.load(state.pretrained) }
+                } label: { Label("内置示例", systemImage: "book.pages").labelStyle(.titleAndIcon) }
+                    .help("比较两份内置实验报告")
             }
             ToolbarItemGroup(placement: .primaryAction) {
-                if state.running { ProgressView().controlSize(.small); Text("正在计算…") }
+                if state.running {
+                    ProgressView().controlSize(.small)
+                    Text(state.job)
+                    Button { state.cancel() } label: { Label("停止", systemImage: "stop.circle") }
+                        .help("停止任务，保留已保存的记录")
+                }
                 Button { state.setup = true } label: {
                     Label("运行实验", systemImage: "play.fill").labelStyle(.titleAndIcon)
                 }.disabled(state.running).help("运行一次新的 PyTorch 低精度对照实验")
+                Button { state.recover() } label: {
+                    Label("恢复报告", systemImage: "clock.arrow.circlepath").labelStyle(.titleAndIcon)
+                }.disabled(state.running).help("从 trace 目录恢复已经写入的检查点，需本地 Python 环境")
                 Button {
                     if let url = state.file { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                 } label: { Label("定位", systemImage: "finder") }
-                    .disabled(state.file == nil || state.file == state.bundled).help("在访达中显示报告")
+                    .disabled(state.file == nil || state.isExample).help("在访达中显示报告")
                 Button { state.export() } label: { Label("导出 CSV", systemImage: "square.and.arrow.up") }
                     .keyboardShortcut("e").disabled(state.report == nil).help("导出全部观测至 CSV")
             }
@@ -65,7 +76,8 @@ private struct Ranking: View {
         let maximum = layers.compactMap(\.mean).max() ?? 0
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
-                Label(state.file == state.bundled ? "内置示例 · 合成数据" :
+                Label(state.file == state.pretrained ? "内置示例 · 预训练语言模型" :
+                        state.file == state.bundled ? "内置示例 · 合成数据" :
                         state.file?.deletingLastPathComponent().lastPathComponent ?? "本地报告",
                       systemImage: "chart.xyaxis.line")
                     .lineLimit(1).font(.callout.weight(.medium)).foregroundStyle(.secondary)
@@ -82,6 +94,15 @@ private struct Ranking: View {
                     Text(report.meta.scaling == "tensor" ? "FP8 按张量缩放" : "FP8 按行缩放")
                     Spacer()
                 }.font(.callout)
+                if report.meta.memory != nil || report.meta.every != nil {
+                    HStack {
+                        if let every = report.meta.every { Text("采样间隔  \(every)") }
+                        if let memory = report.meta.memory {
+                            Text("·")
+                            Text(memory == "shared" ? "共享权重" : "复制模型")
+                        }
+                    }.font(.callout).foregroundStyle(.secondary)
+                }
                 Divider().padding(.vertical, 2)
                 Text("干预效果").font(.headline)
                 Picker("格式", selection: Binding(get: { state.format }, set: { state.setFormat($0) })) {
@@ -147,6 +168,8 @@ private struct Explorer: View {
     var body: some View {
         let data = report.rows.filter { $0.target == state.target }.sorted { $0.step < $1.step }
         let steps = report.checkpoints
+        let trace = ModuleTrace(rows: data, format: state.format, steps: steps)
+        let showMatrix = trace.hasTrace && state.showTrace
         let chosen = data.first { $0.step == state.step && $0.format == state.format }
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
@@ -155,10 +178,20 @@ private struct Explorer: View {
                 Spacer()
                 Text("对照  \(report.meta.reference.uppercased())").foregroundStyle(.secondary)
             }
-            Text(state.metric.detail).font(.callout).foregroundStyle(.secondary)
+            Coverage(meta: report.meta)
+            if let updates = report.meta.updates, let planned = report.meta.planned_updates,
+               updates < planned {
+                Label("仅包含已写入的观测。最近记录为 Step \(updates)，原计划到 Step \(planned)。",
+                      systemImage: "clock.badge.exclamationmark").foregroundStyle(.orange)
+            }
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text(state.metric.rawValue).font(.headline)
+                    if trace.hasTrace {
+                        Picker("图表", selection: $state.showTrace) {
+                            Text("模块追踪").tag(true)
+                            Text("指标曲线").tag(false)
+                        }.pickerStyle(.segmented).labelsHidden().fixedSize()
+                    } else { Text(state.metric.rawValue).font(.headline) }
                     Spacer()
                     ForEach(report.formats, id: \.self) { f in
                         Button { state.setFormat(f) } label: {
@@ -169,9 +202,18 @@ private struct Explorer: View {
                         }.buttonStyle(.plain).disabled(!data.contains { $0.format == f })
                     }
                 }
-                Trend(metric: state.metric, data: data, steps: steps,
-                      formats: report.formats, step: $state.step, selected: state.format)
-                    .frame(height: 193)
+                if showMatrix {
+                    Text("每格表示该模块在当前检查点占梯度差平方和的比例。点选色块切换步骤。")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Heatmap(state: state, trace: trace, maxModules: report.meta.max_modules)
+                } else {
+                    if trace.hasTrace { Text(state.metric.rawValue).font(.headline) }
+                    Text(state.metric.detail).font(.callout).foregroundStyle(.secondary)
+                    Trend(metric: state.metric, data: data, steps: steps,
+                          formats: report.formats, step: $state.step, selected: state.format)
+                        .frame(height: 193)
+                }
+                Divider()
                 HStack {
                     Text("Step \(state.step)").font(.system(.body, design: .monospaced).bold())
                     if steps.count > 1 {
@@ -182,12 +224,17 @@ private struct Explorer: View {
                         .accessibilityLabel("检查点")
                     }
                     Spacer(minLength: 6)
-                    Text("\(state.format.uppercased())  \(state.metric.show(chosen.flatMap(state.metric.value)))")
+                    Text("\(state.metric.rawValue)  \(state.metric.show(chosen.flatMap(state.metric.value)))")
                         .monospacedDigit().fontWeight(.semibold).foregroundStyle(ink(state.format))
                 }
             }.padding(16).background(.background, in: RoundedRectangle(cornerRadius: 12))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(.secondary.opacity(0.16)))
-            Text("同一步的格式对比").font(.headline)
+            HStack {
+                Text("同一步的格式对比").font(.headline)
+                Spacer()
+                Text("Step \(state.step)").font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
             Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 10) {
                 GridRow {
                     Text("格式").gridColumnAlignment(.leading)
@@ -223,9 +270,10 @@ private struct Explorer: View {
                     Spacer()
                     Text("对照梯度 L₂  \(number(row.grad_ref_l2))")
                 }.monospacedDigit().foregroundStyle(.secondary)
+                RouteDetails(row: row)
                 if let name = row.top_param, let share = row.top_share {
                     HStack {
-                        Text("梯度差平方和占比最高")
+                        Text("贡献最高的参数")
                         Text(name).font(.system(.callout, design: .monospaced))
                             .textSelection(.enabled).lineLimit(1).truncationMode(.middle).help(name)
                         Spacer()
@@ -314,6 +362,19 @@ private final class RunOptions: ObservableObject {
     @Published var reference = "fp32"
     @Published var scope = "single"
     @Published var steps = 8
+    @Published var every = 1
+    @Published var memory = "copy"
+    @Published var seed = "17"
+    @Published var headOnly = false
+    @Published var maxModules = 8
+    var validSeed: Int? {
+        guard let value = Int(seed), value >= 0, value <= Int32.max else { return nil }
+        return value
+    }
+    var observed: Int {
+        let final = steps - 1
+        return final / every + 1 + (final % every == 0 ? 0 : 1)
+    }
 }
 
 private struct Setup: View {
@@ -328,7 +389,12 @@ private struct Setup: View {
             Text("在 CPU 上执行 PyTorch 模拟。每个检查点比较同一批次，权重沿 FP32 训练轨迹更新。").foregroundStyle(.secondary)
             Form {
                 Picker("网络", selection: $options.model) {
-                    Text("稀疏专家 MoE").tag("moe"); Text("多层感知机 MLP").tag("mlp")
+                    Text("稀疏专家 MoE").tag("moe")
+                    Text("宽 MoE · 4 个稀疏块，每块 8 个专家").tag("moe-wide")
+                    Text("多层感知机 MLP").tag("mlp")
+                }
+                if options.model == "moe-wide" {
+                    Text("宽 MoE 默认仅干预一组代表性层。").font(.callout).foregroundStyle(.secondary)
                 }
                 Picker("激活对照", selection: $options.reference) {
                     Text("FP32").tag("fp32"); Text("BF16").tag("bf16")
@@ -339,7 +405,24 @@ private struct Setup: View {
                 Picker("干预", selection: $options.scope) {
                     Text("逐层").tag("single"); Text("联合").tag("joint")
                 }
-                Stepper("检查点  \(options.steps)", value: $options.steps, in: 1...100)
+                Picker("内存策略", selection: $options.memory) {
+                    Text("共享权重 · shared").tag("shared")
+                    Text("复制模型 · copy").tag("copy")
+                }
+                Picker("梯度范围", selection: $options.headOnly) {
+                    Text("全模型可训练参数").tag(false)
+                    Text("仅分类头 · head.weight 和 head.bias").tag(true)
+                }
+                Stepper("每步保留贡献最高的前 \(options.maxModules) 个模块", value: $options.maxModules, in: 1...256)
+                HStack {
+                    Stepper("候选点  \(options.steps)", value: $options.steps, in: 1...1000)
+                    Spacer()
+                    Stepper("间隔  \(options.every)", value: $options.every, in: 1...1000)
+                }
+                Text("观测 \(options.observed) 个检查点，包含首步 0 和末步 \(options.steps - 1)。")
+                    .font(.callout).foregroundStyle(.secondary)
+                TextField("随机种子", text: $options.seed).textFieldStyle(.roundedBorder)
+                if options.validSeed == nil { Text("随机种子应为 0 到 2147483647 的整数。").foregroundStyle(.red) }
             }
             Divider()
             Text("Python 解释器 · 需要 PyTorch").font(.headline)
@@ -359,10 +442,14 @@ private struct Setup: View {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("选择位置并运行…") {
+                    guard let seed = options.validSeed else { return }
                     dismiss()
-                    state.run(model: options.model, scaling: options.scaling, reference: options.reference, scope: options.scope, steps: options.steps)
-                }.keyboardShortcut(.defaultAction)
+                    state.run(model: options.model, scaling: options.scaling, reference: options.reference,
+                              scope: options.scope, steps: options.steps, every: options.every,
+                              seed: seed, memory: options.memory, maxModules: options.maxModules,
+                              headOnly: options.headOnly)
+                }.keyboardShortcut(.defaultAction).disabled(options.validSeed == nil)
             }.padding(.top, 10)
-        }.padding(24).frame(width: 510)
+        }.padding(24).frame(width: 540)
     }
 }

@@ -30,10 +30,25 @@ button{background:none;border:0;font:inherit;font-weight:600;padding:0;color:var
 details{padding:14px 22px;border-top:1px solid var(--line);font-size:14px}summary{cursor:pointer;font-weight:550}footer{padding:4px 0 36px}footer b{color:var(--ink)}
 .empty{padding:26px;text-align:center;color:var(--muted)}[hidden]{display:none!important}
 @media(max-width:670px){main,header>div{padding-inline:14px}.pad,.stat{padding:15px}.stats{grid-template-columns:1fr 1fr}.stat:first-child{grid-column:1/-1;border-bottom:1px solid var(--line)}.stat:nth-child(2){border-left:none}.stat b{font-size:20px}.stat small{font-size:12px}header small{display:none}.bar{width:48px}.intro{padding-top:24px}.filters input{width:100%}}
+
+#map th:first-child,#map td:first-child{position:sticky;left:0;z-index:2;background:white;max-width:260px;white-space:normal;overflow-wrap:anywhere;font-size:13px}
+#map th:first-child{z-index:4;background:#f7fafb}
+#map td:not(:first-child),#map th:not(:first-child){text-align:center;min-width:75px;border-left:2px solid white;border-top:2px solid white;padding:9px 5px;font-size:13px}
+#map th[data-selected]{background:#ccebe6}
+#map td[data-selected]{box-shadow:inset 2px 0 #08695e,inset -2px 0 #08695e}
+#map button{padding:4px 7px;color:#00584e;text-decoration:underline;text-underline-offset:3px}
+#map .route td{background:#f7f6ee}
+#focus{padding:16px 22px;background:#f3f9f8;overflow-wrap:anywhere}
+#timeline .pad{padding-bottom:14px}
+#protocol{overflow-wrap:anywhere}.pad h2{min-width:0}
+#source{overflow-wrap:anywhere}
+#target{max-width:100%}
+#trace-summary{margin-top:8px;font-size:14px;color:#173f48}
+@media(max-width:670px){#map th:first-child,#map td:first-child{max-width:140px;min-width:105px;padding-left:12px}#focus{padding:12px}}
 </style>
 <header><div><div class="logo"><div class="mark"><i></i><i></i><i></i></div>PrecisionScope</div><small>Paired probes · Offline report</small></div></header>
 <main>
-<div class="intro"><div class="eyebrow" id="source"></div><h1>How much did the gradients change?</h1><p id="config"></p></div>
+<div class="intro"><div class="eyebrow" id="source"></div><h1>How much did the gradients change?</h1><p id="config"></p><p id="protocol" class="note"></p></div>
 <div class="stats" id="stats"></div>
 <section>
 <div class="pad row"><div><h2>Layer sensitivity</h2><p class="note">Select a row to inspect the same layer across formats.</p></div>
@@ -43,14 +58,20 @@ details{padding:14px 22px;border-top:1px solid var(--line);font-size:14px}summar
 <div class="table"><table id="rank"><thead><tr><th>Layer input</th><th>Test</th><th>Mean ‖Δg‖ / ‖g‖</th><th>Peak ‖Δg‖ / ‖g‖</th><th>Mean |Δ loss|</th><th>Valid / seen</th><th>Support changes</th></tr></thead><tbody></tbody></table><div id="empty" class="empty" hidden>No matching layers. Change the filters above.</div></div>
 </section>
 <section id="detail">
-<div class="pad"><div class="row"><h2 id="target"></h2><select id="metric" aria-label="Chart metric"><option value="grad_rel_l2">Relative gradient change</option><option value="loss_delta">Signed loss change</option><option value="grad_cosine">Gradient cosine</option><option value="activation_rel_l2">Activation rounding error</option><option value="zeroed_fraction">New zeros / nonzero inputs</option></select></div>
+<div class="pad"><div class="row"><h2 id="target"></h2><select id="metric" aria-label="Chart metric"><option value="grad_rel_l2">Relative gradient change</option><option value="grad_diff_l2">Absolute gradient difference</option><option value="grad_ref_l2">Reference gradient norm</option><option value="loss_delta">Signed loss change</option><option value="grad_cosine">Gradient cosine</option><option value="activation_rel_l2">Activation rounding error</option><option value="zeroed_fraction">New zeros / nonzero inputs</option></select></div>
 <div id="legend"></div>
 <svg id="chart" role="img" aria-label="Probe values by checkpoint"></svg>
 <p class="note">Horizontal axis shows checkpoint step. Gaps mark missing or undefined measurements. Hover over a point for its value.</p></div>
+<div id="timeline" hidden>
+<div class="pad"><div class="row"><h2>Where did the gradient change?</h2><select id="trace-format" aria-label="Heatmap format"></select></div>
+<p id="trace-summary"></p>
+<p class="note" id="map-key"></p></div>
+<div class="table"><table id="map"><thead></thead><tbody></tbody></table></div>
+<div id="focus" aria-live="polite"></div></div>
 <details><summary>Inspect individual measurements</summary>
 <div class="table"><table id="raw"><thead><tr><th>Step</th><th>Test</th><th>Ref loss</th><th>Δ loss</th><th>‖Δg‖ / ‖g‖</th><th>Cosine</th><th>New zeros</th><th>Largest contributor to ‖Δg‖²</th><th>Ref only / test only</th></tr></thead><tbody></tbody></table></div></details>
 </section>
-<footer><p><b>Reading the report.</b> Each probe rounds the input of the named module(s) and compares the loss and all trainable gradients with the reference at the same weights and batch. The largest mean is a local sensitivity observation. It does not establish long-run instability or speedup.</p>
+<footer><p><b>Reading the report.</b> Each probe rounds the input of the named module(s) and compares the loss and the recorded parameter gradients with the reference at the same weights and batch. The largest mean is a local sensitivity observation. It does not establish long-run instability or speedup.</p>
 <p>‖Δg‖ / ‖g‖ uses the reference gradient norm. The mean excludes undefined ratios (—). Support changes count checkpoints where some parameters received a gradient in just one pass. Missing gradients contribute zero on the union of active parameters. Each activation error compares a test input with its own rounded value.</p>
 <p id="versions"></p></footer>
 </main>
@@ -91,6 +112,10 @@ stat('Largest mean gradient change',pct(first.rel),first.rel==null?'No defined r
 stat('Paired observations',rows.length,byTarget.size+' intervention(s) · '+formats.length+' format(s)');
 stat('Checkpoints',steps.length,'Step '+steps[0]+' – '+steps[steps.length-1]);
 for(const f of formats)$('format').add(new Option(fmt(f),f));
+$('protocol').textContent=[m.grad_targets?'Gradient scope: '+m.grad_targets.join(', '):'All trainable parameters',
+m.parameters&&m.parameters.toLocaleString('en-US')+' parameters',
+m.every&&'Every '+m.every+' update(s)',m.memory&&m.memory+' mode',
+m.planned_updates!=null&&m.updates<m.planned_updates?'Partial trace: '+m.updates+' of '+m.planned_updates+' planned updates':''].filter(Boolean).join('   ·   ');
 function paint(){
   const q=$('query').value.toLowerCase(),f=$('format').value,k=$('order').value;
   const list=groups.filter(g=>(!f||g.format===f)&&g.target.toLowerCase().includes(q)).sort(desc(k));
@@ -140,9 +165,60 @@ function plot(){
     for(const [s,r] of points){if(r[k]==null)continue;const c=add('circle',{cx:x(s),cy:y(r[k]),r:steps.length>100?1.6:3.8,fill:colors[f],stroke:'#fff','stroke-width':1});add('title',{},fmt(f)+' · step '+s+' · '+display(r[k],8),c)}
   }
   if(!vals.length)add('text',{x:W/2,y:H/2,'text-anchor':'middle'},'No defined values');
+  const options=$('trace-format');options.replaceChildren();
+  for(const f of map.keys())options.add(new Option(fmt(f),f));
+  options.value=selected.format;
+  traceMap();
   const raw=$('raw').tBodies[0];raw.replaceChildren();
   for(const r of a){const tr=el(raw,'tr');for(const v of [r.step,fmt(r.format),num(r.loss_ref),num(r.loss_delta),pct(r.grad_rel_l2),num(r.grad_cosine,7),pct(r.zeroed_fraction),r.top_param?r.top_param+' · '+pct(r.top_share):'—',[r.ref_only.join(', ')||'—',r.test_only.join(', ')||'—'].join(' / ')])el(tr,'td',v)}
 }
+function traceMap(){
+  const f=$('trace-format').value,points=byTarget.get(selected.target).get(f);
+  const all=[...points.values()].sort((a,b)=>a.step-b.step);
+  $('timeline').hidden=!all.some(r=>r.module_shares||r.route_changes);
+  if($('timeline').hidden)return;
+  const score=new Map(),gates=new Set();
+  for(const r of all){
+    for(const [k,v]of Object.entries(r.module_shares||{}))score.set(k,Math.max(score.get(k)||0,v));
+    for(const k of Object.keys(r.route_changes||{}))gates.add(k);
+  }
+  const names=[...score.keys()].sort((a,b)=>score.get(b)-score.get(a)||a.localeCompare(b));
+  const peak=all.reduce((x,r)=>(r.grad_rel_l2??-1)>(x.grad_rel_l2??-1)?r:x,all[0]);
+  $('trace-summary').textContent=fmt(f)+' at '+selected.target+'  ·  '+(peak.grad_rel_l2==null?'No defined gradient ratios':'Peak relative gradient change '+pct(peak.grad_rel_l2)+' at step '+peak.step);
+  $('map-key').textContent='Each cell is a module’s share of the squared gradient difference. Darker cells carry more of the total. A dot means the module was outside the reported positive shares. A dash means unavailable. Select a step to inspect it.'+(gates.size?' The final rows count changed top-2 expert sets per gate.':'');
+  const header=$('map').tHead,body=$('map').tBodies[0];
+  header.replaceChildren();body.replaceChildren();
+  const title=el(header,'tr');el(title,'th','Module / step');
+  function inspect(step){
+    const r=points.get(step);
+    for(const c of $('map').querySelectorAll('[data-step]'))c.toggleAttribute('data-selected',Number(c.dataset.step)===step);
+    const panel=$('focus');panel.replaceChildren();
+    el(panel,'b','Step '+step+' · '+fmt(f));
+    if(!r){el(panel,'p','No observation at this step.');return}
+    const shares=Object.entries(r.module_shares||{}).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]));
+    const mass=shares.reduce((v,x)=>v+x[1],0);
+    el(panel,'p',shares.length?'Largest share: '+shares[0][0]+' ('+pct(shares[0][1])+'). Reported modules account for '+pct(mass)+' of the total.':r.grad_diff_l2===0?'The two gradients match.':'No module breakdown for this step.');
+    const gates=Object.values(r.route_changes||{}),total=gates.reduce((a,b)=>a+b.total,0),changed=gates.reduce((a,b)=>a+b.changed,0);
+    if(total)el(panel,'p',changed+' / '+total+' sample–gate decisions changed the expert set ('+pct(changed/total)+').');
+    el(panel,'small','Relative gradient change '+pct(r.grad_rel_l2)+'   ·   ‖Δg‖ '+num(r.grad_diff_l2)+'   ·   ‖g‖ '+num(r.grad_ref_l2)+'   ·   Signed loss change '+num(r.loss_delta)+'   ·   Gradient cosine '+num(r.grad_cosine,7));
+  }
+  for(const step of steps){const cell=el(title,'th');cell.dataset.step=step;const button=el(cell,'button',String(step));button.onclick=()=>inspect(step)}
+  for(const name of names){
+    const line=el(body,'tr');el(line,'td',name);
+    for(const step of steps){
+      const r=points.get(step),s=r?.module_shares,v=s&&Object.hasOwn(s,name)?s[name]:null;
+      const cell=el(line,'td',v==null?(s&&r.grad_diff_l2?'·':'—'):pct(v));cell.dataset.step=step;
+      if(v!=null){const a=Math.sqrt(Math.max(0,Math.min(1,v)));cell.style.backgroundColor='rgba(0,103,91,'+(0.05+0.95*a)+')';cell.style.color=a>.64?'white':'#0b3332';cell.title='Step '+step+' · '+name+' · '+pct(v)}
+      cell.onclick=()=>inspect(step);
+    }
+  }
+  for(const gate of gates){
+    const line=el(body,'tr',null,'route');el(line,'td','Top-2 · '+gate);
+    for(const step of steps){const rc=points.get(step)?.route_changes;const counts=rc&&Object.hasOwn(rc,gate)?rc[gate]:null;const c=el(line,'td',counts?counts.changed+' / '+counts.total:'—');c.dataset.step=step;c.onclick=()=>inspect(step)}
+  }
+  inspect(peak.step);
+}
+$('trace-format').onchange=traceMap;
 $('query').oninput=paint;$('format').onchange=$('order').onchange=paint;$('metric').onchange=plot;
 window.addEventListener('resize',()=>{if(!$('detail').hidden)plot()});paint();
 </script>

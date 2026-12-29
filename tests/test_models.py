@@ -3,13 +3,13 @@ import unittest
 import torch
 from torch.nn import functional as F
 
-from precisionscope.models import BATCH, make_task
+from precisionscope.models import BATCH, WIDE_TARGETS, make_task
 
 
 class DemoTaskTests(unittest.TestCase):
     def test_rng_state_and_replay(self):
         before = torch.random.get_rng_state()
-        for kind in ("mlp", "moe"):
+        for kind in ("mlp", "moe", "moe-wide"):
             model, probe, train = make_task(kind, 17)
             clone, repeat_probe, repeat_train = make_task(kind, 17)
             for a, b in zip(model.parameters(), clone.parameters()):
@@ -63,6 +63,42 @@ class DemoTaskTests(unittest.TestCase):
             outputs = torch.stack([F.silu(expert(h)) for expert in model.experts], dim=1)
             expected = model.head((weights.unsqueeze(-1) * outputs).sum(dim=1))
             torch.testing.assert_close(model(x), expected)
+
+    def test_wide_targets_and_sparse_dispatch(self):
+        model, probe, train = make_task("moe-wide", 17)
+        linears = {k for k, m in model.named_modules() if isinstance(m, torch.nn.Linear)}
+        self.assertEqual(len(linears), 70)
+        self.assertGreaterEqual(sum(p.numel() for p in model.parameters()), 2_000_000)
+        self.assertEqual(len(set(WIDE_TARGETS)), 6)
+        self.assertTrue(set(WIDE_TARGETS).issubset(linears))
+        self.assertEqual(len(model.blocks), 4)
+        counts, routes, hooks = {}, {}, []
+
+        def count_rows(module, args):
+            counts[module] = counts.get(module, 0) + args[0].shape[0]
+
+        def capture_gate(module, args, output):
+            routes[module] = output.detach().topk(2, dim=-1).indices
+
+        for block in model.blocks:
+            self.assertEqual(len(block.experts), 8)
+            hooks.append(block.gate.register_forward_hook(capture_gate))
+            hooks.extend(m.register_forward_pre_hook(count_rows) for m in block.experts)
+        try:
+            probe(model).backward()
+        finally:
+            for hook in hooks:
+                hook.remove()
+        for block in model.blocks:
+            selected = routes[block.gate].flatten().bincount(minlength=8)
+            self.assertEqual(selected.sum().item(), 2 * BATCH)
+            self.assertEqual([counts.get(m, 0) for m in block.experts], selected.tolist())
+            self.assertGreater(block.gate.weight.grad.norm().item(), 0)
+        for target in WIDE_TARGETS:
+            grad = model.get_submodule(target).weight.grad
+            self.assertGreater(grad.norm().item(), 0)
+        model.zero_grad(set_to_none=True)
+        self.assertTrue(torch.isfinite(train(model, 0)))
 
     def test_validation(self):
         for invalid in (("other", 17), ("moe", -1), ("mlp", True)):

@@ -9,7 +9,10 @@ app="$stage/$name.app"
 resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources/precisionscope"
 cp Info.plist "$app/Contents/"
-cp ../examples/sample/report.json "$resources/"
+sample=../examples/trace/report.json
+if [[ ! -f "$sample" ]]; then sample=../examples/sample/report.json; fi
+cp "$sample" "$resources/report.json"
+cp ../examples/trace/smollm2.json "$resources/smollm2.json"
 cp ../src/precisionscope/*.py "$resources/precisionscope/"
 for optional in ../src/precisionscope/*.html; do
     if [[ -f "$optional" ]]; then cp "$optional" "$resources/precisionscope/"; fi

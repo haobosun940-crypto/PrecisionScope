@@ -2,3 +2,4 @@
 *.sh text eol=lf
 examples/sample/* linguist-generated=true
 docs/stem.svg linguist-generated=true
+examples/trace/*.json linguist-generated=true

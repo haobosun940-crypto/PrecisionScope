@@ -1,18 +1,20 @@
 # PrecisionScope
 
-[中文说明](README.zh-CN.md) · [Measurement protocol](docs/protocol.md) · [Mac viewer](macos/README.md) · [Sample data](examples/sample/summary.csv)
+[中文说明](README.zh-CN.md) · [Get v0.2.0](https://github.com/haobosun940-crypto/PrecisionScope/releases/tag/v0.2.0) · [Methods](docs/protocol.md) · [Mac app](macos/README.md)
 
-**Which layer changes the gradient most when you round its inputs?** PrecisionScope replays one PyTorch loss at fixed weights on a fixed batch. Round one layer at a time, or test a group together. Compare the gradient vector, the loss and the parameter contributing the most to the difference.
+PrecisionScope tracks how rounding a PyTorch layer’s inputs changes gradients elsewhere in the model. Replay a fixed batch during training, inspect the modules that account for the change and see which samples switched experts in a top-2 router. Open the reports offline on any platform.
 
-In the bundled synthetic mixture-of-experts (MoE) example, rounding the input to the first projection to E5M2 changed the loss by just **0.00111** on average in absolute terms. The mean relative change in the full gradient vector was **4.875%**. Looking at loss alone misses that difference.
+**A small change in loss can hide a large change in gradients.** On a 28-token passage from our [SmolLM2-135M experiment](docs/experiments.md), rounding one projection’s inputs to FP8 E4M3FN moved loss by just 0.00563. The gradient vector across three selected weights changed by 25.95% relative to the BF16 reference. Keeping just the first position in BF16 reduced that figure to 1.14%. The result depends on the passage, site and checkpoint.
 
-![Relative gradient change at the stem over eight checkpoints, with BF16, E4M3FN and E5M2 compared against FP32](docs/stem.svg)
+| Explore without installing Python | What to inspect |
+|---|---|
+| [Four-block MoE · offline HTML](https://github.com/haobosun940-crypto/PrecisionScope/releases/download/v0.2.0/PrecisionScope-MoE.html) | Select `blocks.0.gate`, E4M3FN, step 12. The largest relative gradient change coincided with just two changed routing decisions out of 256. |
+| [Pretrained language model · offline HTML](https://github.com/haobosun940-crypto/PrecisionScope/releases/download/v0.2.0/PrecisionScope-SmolLM2.html) | Compare the down projections in blocks 0, 14 and 29 before and during four updates. |
+| [Native Mac app](https://github.com/haobosun940-crypto/PrecisionScope/releases/download/v0.2.0/PrecisionScope-0.2.0-macOS.zip) | Both reports are bundled. Choose **内置示例** to switch experiments. Requires macOS 14+. Ad hoc signed, unnotarized. [Build locally](macos/README.md). |
 
-This is a local activation-rounding experiment. The model still computes with FP32 tensors. The probe does not measure native FP8 throughput, memory savings or long-run convergence.
+## Run the CPU demo
 
-## Run the CPU example
-
-Use Python 3.10+ and PyTorch 2.4+ with CPU float8 cast support. The default example uses synthetic data and requires no downloads after installation.
+Use Python 3.10+ and PyTorch 2.4+ with CPU float8 cast support. After installation the demos require no network or weights.
 
 ```sh
 git clone https://github.com/haobosun940-crypto/PrecisionScope.git
@@ -20,60 +22,69 @@ cd PrecisionScope
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-precisionscope demo --out runs/first
+precisionscope demo --model moe-wide --steps 15 --every 2 --memory shared --out runs/wide
 ```
 
-Open `runs/first/report.html` locally. Choose a layer to compare all three curves, change the metric, or expand the individual measurements. The same folder contains a portable `report.json`, one observation per row in `measurements.csv`, and per-target means in `summary.csv`. Choose a new output folder for each run. To replace a previous report explicitly, add `--overwrite`.
+Open `runs/wide/report.html`. Select an intervention, change the chart metric and click a heatmap column. The chart shows the size of a gradient change. The heatmap shows how its squared norm is split across modules. A missing top-K entry has unknown share. Use the separate absolute and relative curves to check whether a shrinking reference norm is driving the ratio.
 
-**Try it without Python.** Download [the sample HTML](https://github.com/haobosun940-crypto/PrecisionScope/releases/download/v0.1.0/PrecisionScope-sample.html) and open it offline. On macOS 14+, the [native viewer](https://github.com/haobosun940-crypto/PrecisionScope/releases/download/v0.1.0/PrecisionScope-0.1.0-macOS.zip) includes the same example and runs new probes with a local Python environment. The app is ad hoc signed and has not been notarized. You can also [build from source](macos/README.md).
-
-## Change the question
+The example trains a synthetic classifier with 2,117,540 parameters. Four blocks dispatch each sample to two of eight experts. Six intervention sites × three formats × eight observations produce 144 paired measurements in the bundled run. The 15 candidate steps include initialization and 14 optimizer updates. The final step is always sampled by the demo.
 
 ```sh
-# Compare FP8 with BF16 at the same sites. Scale individual rows.
-precisionscope demo --reference bf16 --scaling row --out runs/bf16
-
-# Round the input projection and router together.
-precisionscope demo --scope joint --targets stem gate --out runs/joint
-
-# Discover module names or rebuild an existing report without rerunning the model.
-precisionscope demo --model mlp --list-targets
-precisionscope report runs/first/report.json --out runs/rebuilt
+precisionscope demo --model moe-wide --list-targets
+precisionscope demo --model moe-wide --list-parameters
+precisionscope demo --scope joint --targets stem gate --reference bf16 --scaling row --out runs/joint
+precisionscope demo --grad-targets head.weight head.bias --out runs/head
+precisionscope recover runs/wide/trace --out runs/recovered
+precisionscope report runs/wide/report.json --out runs/rebuilt
 ```
 
-The probe rounds the first activation tensor **entering** each target module. For `stem`, this is the model input. For `gate`, this is the hidden state entering the router. Training updates between checkpoints use the original FP32 model. A full sweep of the default example contains 7 targets × 3 formats × 8 checkpoints = 168 paired measurements.
+Use a fresh folder for each experiment. With `--overwrite` existing report files are replaced and previous trace directories stay intact. The CLI prints the location of the new trace.
 
-## Probe your own PyTorch model
+## Add measurements to a training loop
 
 ```python
 import torch
 from torch import nn
-from precisionscope import probe, save_report
+from precisionscope import TrainingTrace
 
 torch.manual_seed(17)
-model = nn.Sequential(nn.Linear(16, 32), nn.SiLU(), nn.Linear(32, 4)).eval()
-x = torch.randn(64, 16)
-y = torch.randint(4, (64,))
+model = nn.Sequential(nn.Linear(16, 32), nn.SiLU(), nn.Linear(32, 4))
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+x, y = torch.randn(64, 16), torch.randint(4, (64,))
 
-def loss(net):
+def fixed_loss(net):
     return nn.functional.cross_entropy(net(x), y)
 
-rows = probe(model, loss, targets=["0", "2"], reference="bf16", scaling="row", seed=17)
-save_report(rows, "runs/custom", meta={"model": "two projections"})
+trace = TrainingTrace(
+    "runs/custom/trace", fixed_loss, model_name="classifier", batch_id="heldout-v1",
+    targets=["0", "2"], reference="bf16", scaling="row", seed=17, every=2,
+)
+trace.record(model, 0)
+for step in range(1, 6):
+    optimizer.zero_grad(set_to_none=True)
+    train_x, train_y = torch.randn(64, 16), torch.randint(4, (64,))
+    nn.functional.cross_entropy(model(train_x), train_y).backward()
+    optimizer.step()
+    trace.record(model, step, force=(step == 5))
+
+trace.export("runs/custom")
 ```
 
-Pass the model given to the callback through the same fixed batch every time. Avoid drawing a new batch, calling `backward()` or advancing an optimizer in the callback. The probe uses a fresh copy of the model for each pass and needs enough memory for a model copy and gradient snapshots. Start with a small model and a few targets.
+This records steps 0, 2, 4 and 5. Use the callback’s supplied model and fixed inputs. Keep optimizer steps and data-loader advancement outside the callback. For a single checkpoint, use `rows = probe(model, fixed_loss, targets=["0"])` followed by `save_report(rows, "runs/single")`, importing both functions from `precisionscope`.
 
-By default the probe visits each `nn.Linear` once per format. Reused modules are rounded at each call. Explicit names can also target compatible custom modules. To record multiple checkpoints, add `step` to each measurement and pass the combined rows to `save_report`. Keep different seeds, references and scaling strategies in separate reports.
+Each completed measurement step gets a separate JSON file. If training stops early, `precisionscope recover` builds a report from the saved observations. To keep recording, restore your own model, optimizer, random streams and data position, then reconstruct the same trace with `resume=True` and continue after `trace.last_step`. The journal stores measurements and structural metadata only.
 
-## Check robustness and model integration
+## Choose a measurement budget
 
-- [Repeat across seeds](examples/repeat_seeds.py) with `python examples/repeat_seeds.py`. This uses a **BF16** reference by default. In the [three runs](examples/across_seeds.csv), the mean E4M3FN gradient change at the first projection was 1.54%, 5.76% and 2.35% for seeds 17, 42 and 123. Each seed changes both initialization and synthetic data. The variation is a reason to repeat a probe on your own batches.
-- [Run a tiny Llama](examples/transformer_local.py) with `python -m pip install 'transformers>=4.48,<6'` and `python examples/transformer_local.py`. This builds a one-block model from random weights and uses synthetic tokens offline. It probes the attention query and output projections and the feed-forward down projection.
-- [Inspect the protocol](docs/protocol.md) for the scaling rule, gradient support, handling of undefined ratios, reproducibility limits and CPU checks.
+- `memory="copy"` is the default. Each pass deep-copies the model. For a trusted model whose forward pass leaves weights unchanged, `memory="shared"` shares parameter storage but gives each probe private gradient leaves and buffers. See [limitations](docs/protocol.md#memory-and-training-state).
+- `grad_targets` restricts the gradient vector to exact parameter names. This changes the denominator. The report identifies the selected parameters. `targets` independently controls where activations are rounded.
+- `max_modules` sets how many positive module shares to retain per observation. `route_targets` opts into top-2 comparisons for named gates returning aligned two-dimensional logits. The MoE demos configure them automatically.
+- Rounding uses a straight-through derivative at the activation boundary. Computation uses FP32 tensors. The experiment cannot predict native FP8 speed or long-run convergence.
 
-## Development
+## Examples and verification
 
-Run `./scripts/check.sh` after installation. See [Contributing](CONTRIBUTING.md) for numerical test cases and reporting problems. Distributed wrappers, native low-precision training and sparse gradient tensors are outside this release. The included experiments were verified on CPU. CUDA has not been validated.
+[Pretrained model and position ablation](docs/experiments.md) · [Tiny random Llama](examples/transformer_local.py) · [Repeat across seeds](examples/repeat_seeds.py) · [v0.1 sample](examples/sample/summary.csv)
+
+Run `./scripts/check.sh` after installation. [Contributions](CONTRIBUTING.md) with small reproducible tests are welcome. Verified on CPU. CUDA is untested. Distributed wrappers and sparse gradient tensors are unsupported.
 
 [MIT license](LICENSE)

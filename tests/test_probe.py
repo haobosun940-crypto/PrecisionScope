@@ -31,6 +31,7 @@ class ProbeTests(unittest.TestCase):
         )
         self.assertEqual(row["top_param"], "weight")
         self.assertEqual(row["top_share"], 1.0)
+        self.assertEqual(row["module_shares"], {"<root>": 1.0})
         json.dumps(row, allow_nan=False)
 
     def test_bf16_reference_is_local_to_each_intervention(self):

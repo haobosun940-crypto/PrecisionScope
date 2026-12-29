@@ -7,11 +7,12 @@ import math
 import random
 import sys
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
 import torch
 from torch import Tensor, nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from .quantize import FORMATS, SCALINGS, fake_quantize
 
@@ -40,6 +41,106 @@ def _replay_rng(seed: int, device: torch.device):
             np_rng.set_state(numpy_state)
 
 
+# Never materialize a flattened model or a full FP64 copy of a large tensor.
+_CHUNK_ELEMENTS = 262144
+
+
+def _chunks(x, y=None):
+    """Pair matching strided views without flattening non-contiguous tensors."""
+    if x.numel() <= _CHUNK_ELEMENTS:
+        yield x, y
+        return
+    if x.is_contiguous() and (y is None or y.is_contiguous()):
+        x = x.view(-1)
+        y = y.view(-1) if y is not None else None
+    axis = next(i for i, size in enumerate(x.shape) if size > 1)
+    stride = max(1, _CHUNK_ELEMENTS // (x.numel() // x.shape[axis]))
+    for start in range(0, x.shape[axis], stride):
+        size = min(stride, x.shape[axis] - start)
+        a = x.narrow(axis, start, size)
+        b = y.narrow(axis, start, size) if y is not None else None
+        yield from _chunks(a, b)
+
+
+def _moments(x, y):
+    """Reference, test, and change energies plus the dot product."""
+    if x is None:
+        energy, _, _, _ = _moments(y, None)
+        return 0.0, energy, energy, 0.0
+    sums = x.new_zeros(4, dtype=torch.float64)
+    for a, b in _chunks(x, y):
+        left = a.double()
+        sums[0].add_(left.square().sum())
+        if b is not None:
+            right = b.double()
+            sums[1].add_(right.square().sum())
+            sums[2].add_((left - right).square_().sum())
+            sums[3].add_((left * right).sum())
+            del right
+        del left
+    result = sums.tolist()
+    if not all(map(math.isfinite, result)):
+        raise ValueError("non-finite gradient")
+    if y is None:
+        return result[0], 0.0, result[0], 0.0
+    return tuple(result)
+
+
+class _ReadOnlyWeights(TorchDispatchMode):
+    """Block ordinary eager PyTorch writes to shared storage, including views.
+
+    This is an accidental-write guard for trusted callbacks, not isolation
+    from native extensions, direct storage access, NumPy aliases, or threads.
+    """
+
+    def __init__(self, model):
+        super().__init__()
+        self.storage = {p.untyped_storage().data_ptr() for p in model.parameters() if p.numel()}
+
+    def _check(self, value):
+        if isinstance(value, Tensor) and value.layout == torch.strided:
+            if value.untyped_storage().data_ptr() in self.storage:
+                raise RuntimeError("shared model weights are read-only; use memory='copy'")
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                self._check(item)
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func._schema.is_mutable:
+            for i, arg in enumerate(func._schema.arguments):
+                if arg.alias_info is not None and arg.alias_info.is_write:
+                    self._check(args[i] if i < len(args) else kwargs.get(arg.name))
+        return func(*args, **kwargs)
+
+
+def _check_shared(model):
+    hooks = ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
+    if any(getattr(nn.modules.module, "_global" + hook, None) for hook in hooks):
+        raise ValueError("shared mode does not support global module hooks")
+    for mod in model.modules():
+        if any(getattr(mod, hook, None) for hook in hooks):
+            raise ValueError("shared mode does not support pre-existing module hooks")
+        if isinstance(mod, (nn.Embedding, nn.EmbeddingBag)) and mod.max_norm is not None:
+            raise ValueError("max_norm modifies weights in place; use memory='copy'")
+    for p in model.parameters():
+        if type(p) is not nn.Parameter or p.layout != torch.strided:
+            raise TypeError("shared mode requires standard dense nn.Parameter weights")
+        if p._backward_hooks or getattr(p, "_post_accumulate_grad_hooks", None):
+            raise ValueError("shared mode does not support pre-existing parameter hooks")
+
+
+def _clone(model, shared):
+    if not shared:
+        return copy.deepcopy(model)
+    # One leaf per *object*, including when a weight occurs under several
+    # module paths. Module state and buffers still pass through deepcopy.
+    memo = {
+        id(p): nn.Parameter(p.detach(), requires_grad=p.requires_grad) for p in model.parameters()
+    }
+    return copy.deepcopy(model, memo)
+
+
 @dataclass
 class _ActivationStats:
     """Pool squared norms and element counts over all calls to the active hooks."""
@@ -53,11 +154,19 @@ class _ActivationStats:
     @torch.no_grad()
     def record(self, x: Tensor, y: Tensor) -> None:
         self.calls += 1
-        original = x.double()
-        self.energy += float(original.square().sum())
-        self.error += float((y.double() - original).square().sum())
-        self.nonzero += int(torch.count_nonzero(x))
-        self.zeroed += int(torch.count_nonzero((x != 0) & (y == 0)))
+        totals = x.new_zeros(4, dtype=torch.float64)
+        for a, b in _chunks(x, y):
+            original = a.double()
+            totals[0].add_(original.square().sum())
+            totals[1].add_((b.double() - original).square_().sum())
+            totals[2].add_(torch.count_nonzero(a))
+            totals[3].add_(torch.count_nonzero((a != 0) & (b == 0)))
+            del original
+        energy, error, nonzero, zeroed = totals.tolist()
+        self.energy += energy
+        self.error += error
+        self.nonzero += int(nonzero)
+        self.zeroed += int(zeroed)
 
 
 @dataclass
@@ -65,10 +174,48 @@ class _Run:
     loss: float
     gradients: dict[str, Tensor]
     activations: _ActivationStats
+    routes: dict[str, list[tuple[int, Tensor]]]
 
 
-def _run(model, loss_fn, names, fmt, scaling, seed, device) -> _Run:
+def _capture_route(name, records):
+    def capture(module, args, output):
+        if (
+            not isinstance(output, Tensor)
+            or output.ndim != 2
+            or output.size(1) < 2
+            or not output.is_floating_point()
+        ):
+            raise ValueError(f"route target {name} must return floating [N, E] logits with E >= 2")
+        scores = output.detach()
+        if not torch.isfinite(scores).all():
+            raise ValueError(f"non-finite route logits from {name}")
+        selected = scores.topk(2, dim=-1).indices.sort(dim=-1).values
+        records.append((scores.size(1), selected.cpu()))
+
+    return capture
+
+
+def _route_changes(ref, test):
+    changes = {}
+    for name, left in ref.items():
+        right = test[name]
+        if not left or len(left) != len(right):
+            raise ValueError(f"route target {name}: missing or unmatched gate calls")
+        changed = total = 0
+        for (e1, a), (e2, b) in zip(left, right):
+            if e1 != e2 or a.shape != b.shape:
+                raise ValueError(f"route target {name}: gate output shapes differ between passes")
+            changed += int((a != b).any(dim=-1).sum())
+            total += a.shape[0]
+        changes[name] = {"changed": changed, "total": total}
+    return changes
+
+
+def _run(
+    model, loss_fn, names, fmt, scaling, seed, device, shared, grad_names, route_names
+) -> _Run:
     stats = _ActivationStats()
+    routes = {name: [] for name in route_names}
 
     def round_input(module, args, kwargs):
         if not args and "input" not in kwargs:
@@ -80,17 +227,25 @@ def _run(model, loss_fn, names, fmt, scaling, seed, device) -> _Run:
             return (y, *args[1:]), kwargs
         return args, {**kwargs, "input": y}
 
-    with _replay_rng(seed, device), torch.enable_grad(), torch.autocast(device.type, enabled=False):
-        # A fresh instance keeps training-mode buffers, gradients and even
-        # ordinary Python module attributes isolated between runs.
-        candidate = copy.deepcopy(model)
+    guard = _ReadOnlyWeights(model) if shared else nullcontext()
+    with (
+        _replay_rng(seed, device),
+        torch.enable_grad(),
+        torch.autocast(device.type, enabled=False),
+        guard,
+    ):
+        candidate = _clone(model, shared)
         modules = _modules(candidate)
-        params = {name: p for name, p in candidate.named_parameters() if p.requires_grad}
+        params = {n: p for n, p in candidate.named_parameters() if n in grad_names}
         handles = []
         try:
             for name in names:
                 handles.append(
                     modules[name].register_forward_pre_hook(round_input, with_kwargs=True)
+                )
+            for name in route_names:
+                handles.append(
+                    modules[name].register_forward_hook(_capture_route(name, routes[name]))
                 )
             loss = loss_fn(candidate)
             if not isinstance(loss, Tensor) or loss.ndim != 0 or not loss.is_floating_point():
@@ -101,41 +256,35 @@ def _run(model, loss_fn, names, fmt, scaling, seed, device) -> _Run:
                 raise ValueError("loss_fn must return a differentiable loss")
             grads = torch.autograd.grad(loss, tuple(params.values()), allow_unused=True)
             used = {n: g.detach() for n, g in zip(params, grads) if g is not None}
-            if not used:
-                raise ValueError("loss is disconnected from the supplied model's parameters")
             if any(g.layout != torch.strided for g in used.values()):
                 raise TypeError("sparse gradient tensors are unsupported")
-            if any(not torch.isfinite(g).all() for g in used.values()):
-                raise ValueError(f"non-finite gradient in {fmt} pass")
-            return _Run(loss.item(), used, stats)
+            return _Run(loss.item(), used, stats, routes)
         finally:
             for handle in handles:
                 handle.remove()
 
 
-def _compare(ref: _Run, test: _Run, target: str, fmt: str) -> dict:
-    # Union of connected parameter names. A branch with no gradient in one
-    # pass contributes a zero vector on that side. Avoid concatenating a model.
+def _compare(ref: _Run, test: _Run, target: str, fmt: str, max_modules: int) -> dict:
+    # Union of connected parameter names. Unused parameters on one side
+    # supply a zero vector there, including when an entire expert is skipped.
     a, b = ref.gradients, test.gradients
+    if not a and not b:
+        raise ValueError("loss is disconnected from all selected parameters on both passes")
     ref_sq = test_sq = diff_sq = dot = 0.0
     top_param, top_sq = None, 0.0
+    by_module = {}
     for name in sorted(a.keys() | b.keys()):
-        if name in a:
-            x = a[name].double()
-            nx = float(x.square().sum())
-            ref_sq += nx
-        if name in b:
-            y = b[name].double()
-            ny = float(y.square().sum())
-            test_sq += ny
-        if name in a and name in b:
-            change = float((x - y).square().sum())
-            dot += float((x * y).sum())
-        else:
-            change = nx if name in a else ny
+        nx, ny, change, product = _moments(a.get(name), b.get(name))
+        ref_sq += nx
+        test_sq += ny
+        dot += product
         diff_sq += change
+        if change > 0:
+            parent = name.rpartition(".")[0] or "<root>"
+            by_module[parent] = by_module.get(parent, 0.0) + change
         if change > top_sq:
             top_param, top_sq = name, change
+    ranking = sorted(by_module.items(), key=lambda pair: (-pair[1], pair[0]))[:max_modules]
     cosine = dot / math.sqrt(ref_sq * test_sq) if ref_sq and test_sq else None
     stats = test.activations
     return {
@@ -153,6 +302,8 @@ def _compare(ref: _Run, test: _Run, target: str, fmt: str) -> dict:
         "calls": stats.calls,
         "top_param": top_param,
         "top_share": top_sq / diff_sq if diff_sq else None,
+        "module_shares": {name: value / diff_sq for name, value in ranking},
+        "route_changes": _route_changes(ref.routes, test.routes),
         "ref_only": sorted(a.keys() - b.keys()),
         "test_only": sorted(b.keys() - a.keys()),
     }
@@ -181,8 +332,12 @@ def probe(
     scaling: str = "tensor",
     seed: int = 0,
     reference: str = "fp32",
+    memory: str = "copy",
+    grad_targets: Iterable[str] | None = None,
+    max_modules: int = 8,
+    route_targets: Iterable[str] | None = None,
 ) -> list[dict]:
-    """Compare a scalar loss and all trainable gradients at fixed weights.
+    """Compare a scalar loss and selected trainable gradients at fixed weights.
 
     The callback must use its supplied model and the same batch on every
     invocation. Each pass deep-copies the original model, including its
@@ -198,12 +353,29 @@ def probe(
     rounds at the same sites in BF16, while activation error always compares
     the test quantizer's own incoming and outgoing values.
 
-    Undefined ratios and cosine similarities are returned as None.
+    memory="copy" isolates all model tensors. In memory="shared", new
+    Parameter leaves share the original weight storage while buffers and
+    module state are copied. Use only trusted, read-only eager models and
+    callbacks, never in-place weight updates, custom hooks, native extensions,
+    external storage writes or concurrent training. The write guard catches
+    ordinary mutable PyTorch operators, not every possible source of mutation.
+
+    grad_targets selects exact trainable parameter names, or all by default.
+    Tied parameters count once under the first name from named_parameters().
+    The top max_modules direct parents are ranked by their fraction of the
+    total squared gradient change. Omitted shares are not renormalized.
+    route_targets optionally records unordered top-2 assignment changes at
+    named gates returning [N, E] logits. Calls and rows must correspond in
+    order between passes. Undefined ratios and cosine similarities are None.
     """
     if not isinstance(model, nn.Module) or not callable(loss_fn):
         raise TypeError("provide a torch.nn.Module and a callable loss_fn")
     if torch.is_inference_mode_enabled():
         raise RuntimeError("probe requires autograd; exit torch.inference_mode first")
+    if memory not in ("copy", "shared"):
+        raise ValueError("memory must be copy or shared")
+    if type(max_modules) is not int or not 1 <= max_modules <= 10000:
+        raise ValueError("max_modules must be an integer between 1 and 10000")
     if scope not in ("single", "joint") or scaling not in SCALINGS:
         raise ValueError("scope must be single or joint and scaling must be tensor or row")
     if reference not in ("fp32", "bf16"):
@@ -223,8 +395,27 @@ def probe(
     missing = set(names) - modules.keys()
     if missing:
         raise ValueError(f"unknown targets: {', '.join(sorted(missing))}")
-    if not any(p.requires_grad for p in model.parameters()):
+    route_names = [] if route_targets is None else _distinct(route_targets, "route_targets")
+    missing = set(route_names) - modules.keys()
+    if missing:
+        raise ValueError(f"unknown route targets: {', '.join(sorted(missing))}")
+    trainable = {id(p): n for n, p in model.named_parameters() if p.requires_grad}
+    if not trainable:
         raise ValueError("model must contain trainable parameters")
+    if grad_targets is not None:
+        aliases = {
+            n: trainable[id(p)]
+            for n, p in model.named_parameters(remove_duplicate=False)
+            if p.requires_grad
+        }
+        requested = _distinct(grad_targets, "grad_targets")
+        missing = set(requested) - aliases.keys()
+        if missing:
+            raise ValueError(f"unknown or frozen grad_targets: {', '.join(sorted(missing))}")
+        grad_targets = sorted({aliases[n] for n in requested})
+    grad_names = set(trainable.values() if grad_targets is None else grad_targets)
+    if memory == "shared":
+        _check_shared(model)
     tensors = [*model.parameters(), *model.buffers()]
     device = tensors[0].device
     if device.type not in ("cpu", "cuda") or any(t.device != device for t in tensors):
@@ -233,7 +424,21 @@ def probe(
         raise TypeError("floating parameters and buffers must be FP32")
 
     def run(group, fmt):
-        return _run(model, loss_fn, group, fmt, scaling, seed, device)
+        result = _run(
+            model,
+            loss_fn,
+            group,
+            fmt,
+            scaling,
+            seed,
+            device,
+            memory == "shared",
+            grad_names,
+            route_names,
+        )
+        if not result.gradients and grad_targets is None:
+            raise ValueError("loss is disconnected from the supplied model's parameters")
+        return result
 
     baseline = run([], "fp32") if reference == "fp32" else None
     groups = [[name] for name in names] if scope == "single" else [names]
@@ -243,8 +448,16 @@ def probe(
         for fmt in choices:
             test = run(group, fmt)
             if test.activations.calls:
-                row = _compare(ref, test, " + ".join(group), fmt)
-                row.update(reference=reference, seed=seed, scope=scope, scaling=scaling)
+                row = _compare(ref, test, " + ".join(group), fmt, max_modules)
+                row.update(
+                    reference=reference,
+                    seed=seed,
+                    scope=scope,
+                    scaling=scaling,
+                    grad_targets=grad_targets,
+                    memory=memory,
+                    max_modules=max_modules,
+                )
                 rows.append(row)
             del test
         del ref

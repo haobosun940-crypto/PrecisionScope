@@ -1,31 +1,30 @@
 # PrecisionScope 低精度训练分析工具
 
-[English](README.md) · [实验口径](docs/protocol.md) · [逐层结果](examples/sample/summary.csv) · [下载首版](https://github.com/haobosun940-crypto/PrecisionScope/releases/tag/v0.1.0)
+[English](README.md) · [下载 v0.2.0](https://github.com/haobosun940-crypto/PrecisionScope/releases/tag/v0.2.0) · [实验方法](docs/protocol.md) · [完整复现步骤](docs/experiments.md)
 
-训练时把某一层的输入换成低精度，损失值可能几乎不变，梯度却已经偏移。PrecisionScope 在相同权重和同一批样本上重做前向和反向计算，比较 BF16、FP8 E4M3FN 和 FP8 E5M2 三种格式。你可以逐层定位影响最大的舍入位置，也能检查几个位置一起舍入的结果。
+PrecisionScope 在同一组权重、同一批样本上，比较低精度舍入前后的损失和梯度。训练期间可以定期采样。你能看到在哪一层舍入影响最大、梯度差集中在哪些模块，以及稀疏专家模型里有多少次路由发生了变化。
 
-![输入层在 8 个检查点上的相对梯度变化](docs/stem.svg)
+## 先看两个实测案例
 
-## 先看一个实验
+**在混合专家模型里，少数路由切换也可能伴随明显的梯度变化。** 打开[四层 MoE 报告](https://github.com/haobosun940-crypto/PrecisionScope/releases/download/v0.2.0/PrecisionScope-MoE.html)，选中 `blocks.0.gate`、E4M3FN 和第 12 步。64 个合成样本经过 4 个路由层，共有 256 次选择专家的机会。只有 2 次选出的专家集合变化，但全模型梯度相对差达到 35.83%。这个数字描述两次计算的差异，无法单独证明路由切换造成了全部偏差。
 
-内置的混合专家模型有 4 个专家，每个样本只进入其中 2 个。用固定的 64 个合成样本，观察 7 次 FP32 更新前后的 8 组权重。每次只改变一个位置的输入精度，与没有插入舍入操作的 FP32 对照组比较。
+**在预训练语言模型里，单个位置可以改变两种格式的误差排序。** 打开 [SmolLM2-135M 报告](https://github.com/haobosun940-crypto/PrecisionScope/releases/download/v0.2.0/PrecisionScope-SmolLM2.html)。训练前，在一段 28 个词元的短文上，只舍入第 29 层前馈网络输出投影的输入。以下结果均以相同位置的 BF16 激活为对照，梯度只统计第 0、14、29 层的三个投影权重矩阵。
 
-| 输入位置 | BF16 | E4M3FN | E5M2 |
-|---|---:|---:|---:|
-| 第一层 stem | 0.071% | 1.530% | 4.875% |
-| 路由层 gate | 0.018% | 1.291% | 4.225% |
-| 输出层 head | 0.036% | 0.647% | 1.340% |
+| 处理方式 | E4M3FN 梯度相对差 | E5M2 梯度相对差 |
+|---|---:|---:|
+| 所有位置都用对应的 FP8 格式 | 25.95% | 10.46% |
+| 首个位置保留 BF16，其余位置使用 FP8 | 1.14% | 2.13% |
 
-表中是各检查点全模型梯度相对变化的均值，随机种子为 17。第一层使用 E5M2 时，损失的平均绝对变化只有 0.00111，梯度变化仍值得检查。换模型、换批次或换种子后，层的排序可能改变。示例使用合成数据，测量的是激活舍入的即时影响，不能据此判断真实硬件提速或最终模型质量。
+第二行来自[单独的消融实验](examples/position_ablation.py)。改变一个位置后，误差较小的格式也变了。这个结果只适用于当前文本、权重和舍入点，尚不足以制定通用的混合精度策略。
 
-## 在 Mac 上运行
+## 在 Mac 上查看和运行
 
-1. 打开 [macOS 版](https://github.com/haobosun940-crypto/PrecisionScope/releases/download/v0.1.0/PrecisionScope-0.1.0-macOS.zip)，或按[构建说明](macos/README.md)从源码编译。支持 macOS 14 及以上的 Apple 芯片和 Intel Mac。分发版使用本地签名，未经过苹果公证。
-2. 选中左侧的格式和层，拖动检查点滑块。先看同一步三种格式的差异，再看下方哪一个参数对梯度差平方和贡献最大。输入被舍入的位置与梯度变化最大的参数可能分属不同层。
-3. 点击「运行实验」，选择模型、激活对照、缩放方式和检查点数。读取报告无需 Python，运行实验需要安装 PyTorch 的 Python 解释器。程序会在你选定的位置新建子目录。
-4. 其他系统可以直接下载[离线交互报告](https://github.com/haobosun940-crypto/PrecisionScope/releases/download/v0.1.0/PrecisionScope-sample.html)，或使用下方的命令行工具。
+1. 下载 [Mac 原生应用](https://github.com/haobosun940-crypto/PrecisionScope/releases/download/v0.2.0/PrecisionScope-0.2.0-macOS.zip)，或[从源码构建](macos/README.md)。支持 macOS 14 以上的 Apple 芯片与 Intel Mac，分发版采用本地签名，未经过苹果公证。
+2. 「内置示例」可切换两个实验。左侧选舍入位置和格式，右侧在「模块追踪」与曲线之间切换。热力图中的列代表检查点，行代表梯度发生变化的模块。点击单元格能查看对应步骤的结果。
+3. 梯度相对差增大时，同时查看「梯度差范数」和「对照梯度范数」。如果分母下降更快，绝对差减小也会出现相对差增大。热力图只保留贡献最大的若干项，未列出的模块不能按零处理。
+4. 点击「运行实验」可运行合成分类任务，选择采样间隔、随机种子和梯度统计范围。查看内置报告无需 Python。运行实验或恢复报告需要本地 Python 和 PyTorch。预训练模型实验使用下面的独立脚本。
 
-## 从源码开始
+## 安装 Python 包
 
 ```sh
 git clone https://github.com/haobosun940-crypto/PrecisionScope.git
@@ -33,26 +32,23 @@ cd PrecisionScope
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
-precisionscope demo --out runs/first
+precisionscope demo --model moe-wide --steps 15 --every 2 --memory shared --out runs/wide
 ```
 
-打开 `runs/first/report.html` 查看曲线。原生应用读取同目录下的 `report.json`。`measurements.csv` 保存逐步结果，`summary.csv` 保存按干预位置与格式分组的汇总。重新运行时换个目录可以保留上一轮结果。
+需要 Python 3.10+ 和支持 CPU float8 转换的 PyTorch 2.4+。上述命令从第 0 步开始，每隔两次更新测量一次，直到第 14 步，产生 8 个检查点。示例有 211.75 万个参数，默认只逐个测量 6 处输入。打开 `runs/wide/report.html` 查看离线报告，原生应用读取 `report.json`。逐步数据保存在 `measurements.csv`，分组统计保存在 `summary.csv`。
+
+训练中断后，在应用选择「恢复报告」并打开对应的 `trace` 文件夹，或运行以下命令。
 
 ```sh
-# 只比较两个 FP8 格式和同位置 BF16 对照，每行独立缩放
-precisionscope demo --reference bf16 --scaling row --out runs/paired
-
-# 同时舍入第一层和路由层的输入
-precisionscope demo --scope joint --targets stem gate --out runs/joint
-
-# 用 17、42、123 三个种子重复测量，以 BF16 为对照
-python examples/repeat_seeds.py
+precisionscope recover runs/wide/trace --out runs/recovered
 ```
 
-三个种子会改变初始化和合成样本。重新测量后，第一层 E4M3FN 相对 BF16 的梯度变化均值分别为 1.54%、5.76%、2.35%。[逐种子表](examples/across_seeds.csv)保留了各次结果和样本标准差。比较前要先看对照组，不能把这组数直接当成上表的重复。
+每个已完成的采样点单独保存。要继续训练，需要先由自己的训练程序恢复权重、优化器、随机状态和数据位置。用相同配置创建 `TrainingTrace(..., resume=True)`，再从已记录的最后一步之后继续测量。
 
-## 接入自己的模型
+## 接入自己的研究
 
-参见 [PyTorch 示例](README.md#probe-your-own-pytorch-model)和[不下载权重的微型 Llama 示例](examples/transformer_local.py)。模型参数和浮点缓冲区使用 FP32，输入测量位置可以指定。每次测量会复制模型并对参数求梯度，先从小模型和少数层开始。当前已在 CPU 验证，未测试 CUDA 和分布式训练。
+- [训练循环示例](README.md#add-measurements-to-a-training-loop)展示如何固定测量批次并按步采样。默认每次复制模型，`shared` 只适合可信、不会原地改写权重的模型。
+- [SmolLM2 复现实验](docs/experiments.md)需要自行取得公开权重。仓库和应用不包含预训练权重。
+- [离线微型 Llama](examples/transformer_local.py)使用随机初始化和合成词元。[跨种子示例](examples/repeat_seeds.py)可查看不同初始化和合成样本带来的波动。
 
-本项目采用 [MIT 许可](LICENSE)。欢迎用能复现问题的小模型和合成数据[提交反馈](https://github.com/haobosun940-crypto/PrecisionScope/issues)。
+本版本已在 CPU 验证，采用 FP32 计算和指定位置的低精度激活舍入。尚未验证 CUDA、分布式训练或原生 FP8 性能。项目采用 [MIT 许可](LICENSE)，欢迎用合成输入[提交可复现的问题](https://github.com/haobosun940-crypto/PrecisionScope/issues)。

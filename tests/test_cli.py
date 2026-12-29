@@ -59,6 +59,38 @@ class CLITests(unittest.TestCase):
             self.assertEqual(row["target"], "stem + gate")
             self.assertIn(row["format"], ("e4m3fn", "e5m2"))
 
+    def test_sparse_sampling_and_recovery(self):
+        out = self.out / "wide"
+        self.run_cli(
+            "demo",
+            "--model",
+            "moe-wide",
+            "--steps",
+            5,
+            "--every",
+            3,
+            "--out",
+            out,
+            "--grad-targets",
+            "head.weight",
+            "head.bias",
+            "--memory",
+            "shared",
+            "--targets",
+            "head",
+            "--formats",
+            "e5m2",
+        )
+        data = load_report(out / "report.json")
+        self.assertEqual([r["step"] for r in data["rows"]], [0, 3, 4])
+        self.assertEqual(data["meta"]["steps"], 3)
+        self.assertEqual(data["meta"]["grad_targets"], ["head.bias", "head.weight"])
+        for row in data["rows"]:
+            self.assertEqual(len(row["route_changes"]), 4)
+            self.assertEqual(sum(c["changed"] for c in row["route_changes"].values()), 0)
+        self.run_cli("recover", out / "trace", "--out", self.out / "copy")
+        self.assertEqual(data, load_report(self.out / "copy" / "report.json"))
+
     def test_diagnostics(self):
         self.assertIn("gate", self.run_cli("demo", "--list-targets"))
         self.assertIn("unknown targets", self.run_cli("demo", "--targets", "missing", expected=2))

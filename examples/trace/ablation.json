@@ -1,0 +1,116 @@
+{
+  "meta": {
+    "model": "SmolLM2-135M",
+    "step": 0,
+    "seed": 17,
+    "device": "cpu",
+    "target": "model.layers.29.mlp.down_proj",
+    "grad_targets": [
+      "model.layers.0.mlp.down_proj.weight",
+      "model.layers.14.mlp.down_proj.weight",
+      "model.layers.29.mlp.down_proj.weight"
+    ],
+    "reference": "bf16",
+    "scaling": "row",
+    "batch_id": "river-v1",
+    "probe_tokens": 28,
+    "first_token": "In",
+    "first_label": "\u0120May",
+    "loss_ref": 3.708489418029785,
+    "original_nonzero": 43008,
+    "torch": "2.13.0",
+    "transformers": "5.27.1",
+    "numpy": "2.4.4",
+    "ml_dtypes": "0.7.0"
+  },
+  "results": {
+    "e4m3fn": {
+      "full": {
+        "loss": 3.7141237258911133,
+        "loss_delta": 0.005634307861328125,
+        "grad_rel_l2": 0.25951317327210915,
+        "module_shares": {
+          "model.layers.0.mlp.down_proj": 0.0006682475518975928,
+          "model.layers.14.mlp.down_proj": 6.144748918840896e-06,
+          "model.layers.29.mlp.down_proj": 0.9993256076991835
+        },
+        "activation_rel_l2": 0.022933459998492042,
+        "zeroed_count": 36,
+        "zeroed_fraction": 0.0008370535714285714
+      },
+      "first_position_bf16": {
+        "loss": 3.7088284492492676,
+        "loss_delta": 0.0003390312194824219,
+        "grad_rel_l2": 0.011395506178390177,
+        "module_shares": {
+          "model.layers.0.mlp.down_proj": 0.02149515833676782,
+          "model.layers.14.mlp.down_proj": 0.0030367356113145207,
+          "model.layers.29.mlp.down_proj": 0.9754681060519176
+        },
+        "activation_rel_l2": 0.018927246399067284,
+        "zeroed_count": 32,
+        "zeroed_fraction": 0.000744047619047619
+      },
+      "zeros_bf16": {
+        "loss": 3.7141218185424805,
+        "loss_delta": 0.0056324005126953125,
+        "grad_rel_l2": 0.2595144065512617,
+        "module_shares": {
+          "model.layers.0.mlp.down_proj": 0.0006682473024337849,
+          "model.layers.14.mlp.down_proj": 6.144762969798538e-06,
+          "model.layers.29.mlp.down_proj": 0.9993256079345965
+        },
+        "activation_rel_l2": 0.022933459956458842,
+        "zeroed_count": 0,
+        "zeroed_fraction": 0.0
+      },
+      "attribution": {
+        "first_input_norm_bf16": 581.0938922220186,
+        "first_downstream_change_l2": 0.0028126351204967944,
+        "first_projected_share": 0.9951387151089819,
+        "downstream_term_l2": 1.6424253257456458,
+        "direct_term_l2": 0.1239852124668334,
+        "weight_change_l2": 1.6453054273862429,
+        "decomposition_residual_l2": 1.1078511411442047e-06
+      }
+    },
+    "e5m2": {
+      "full": {
+        "loss": 3.7315354347229004,
+        "loss_delta": 0.023046016693115234,
+        "grad_rel_l2": 0.1046148794734446,
+        "module_shares": {
+          "model.layers.0.mlp.down_proj": 0.005329273498528169,
+          "model.layers.14.mlp.down_proj": 0.00014902945562088467,
+          "model.layers.29.mlp.down_proj": 0.9945216970458509
+        },
+        "activation_rel_l2": 0.044302012601934414,
+        "zeroed_count": 0,
+        "zeroed_fraction": 0.0
+      },
+      "first_position_bf16": {
+        "loss": 3.7020275592803955,
+        "loss_delta": -0.0064618587493896484,
+        "grad_rel_l2": 0.02128518875895957,
+        "module_shares": {
+          "model.layers.0.mlp.down_proj": 0.03285889251393921,
+          "model.layers.14.mlp.down_proj": 0.0035853801744534647,
+          "model.layers.29.mlp.down_proj": 0.9635557273116072
+        },
+        "activation_rel_l2": 0.03762455294748894,
+        "zeroed_count": 0,
+        "zeroed_fraction": 0.0
+      },
+      "zeros_bf16": null,
+      "attribution": {
+        "first_input_norm_bf16": 581.0938922220186,
+        "first_downstream_change_l2": 0.0010793372933376316,
+        "first_projected_share": 0.9679370387032149,
+        "downstream_term_l2": 0.6268257306338367,
+        "direct_term_l2": 0.22437158901197365,
+        "weight_change_l2": 0.6616589695015829,
+        "decomposition_residual_l2": 1.1085556232934212e-06
+      }
+    }
+  }
+}

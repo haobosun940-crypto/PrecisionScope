@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "precisionscope"
-version = "0.1.0"
+version = "0.2.0"
 description = "Measure how rounding individual PyTorch layer inputs changes loss and gradients."
 readme = "README.md"
 license = "MIT"
