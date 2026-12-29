@@ -1,0 +1,4 @@
+*.csv text eol=lf
+*.sh text eol=lf
+examples/sample/* linguist-generated=true
+docs/stem.svg linguist-generated=true

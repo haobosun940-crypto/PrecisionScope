@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>PrecisionScope · Activation rounding</title>
+<style>
+:root{font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#182b37;background:#f5f7fa;--muted:#586b77;--line:#dce4e8;--ink:#183644;--mint:#03796c;--blue:#405bc5;--orange:#b14b17}
+*{box-sizing:border-box}body{margin:0}main,header>div{max-width:1140px;margin:auto;padding:0 28px}
+header{background:#102e38;color:#f9feff}header>div,.row{display:flex;align-items:center;gap:14px;justify-content:space-between;flex-wrap:wrap}
+header>div{padding-block:18px;letter-spacing:-.4px;font-size:18px;font-weight:650}header small{color:#b4d7d6;font-weight:450;letter-spacing:.2px}
+.logo{display:flex;gap:9px;align-items:center}.mark{display:flex;align-items:end;gap:3px;height:20px}.mark i{border-radius:1px;width:4px;background:#82e7d4;height:12px}.mark i:nth-child(2){height:20px}.mark i:last-child{height:16px}
+h1{font-size:clamp(25px,3.6vw,36px);line-height:1.15;margin:0;letter-spacing:-1.1px}h2{font-size:19px;margin:0;letter-spacing:-.5px;color:var(--ink);overflow-wrap:anywhere}p{margin:6px 0;color:var(--muted)}
+small,footer,.note{font-size:13px;color:var(--muted)}.intro{padding:32px 0 20px}
+.eyebrow{font-size:11px;font-weight:700;color:var(--mint);letter-spacing:1.4px;text-transform:uppercase;margin-bottom:10px}
+.stats{display:grid;grid-template-columns:1.5fr 1fr 1fr;gap:0;margin:0 0 26px;border:1px solid var(--line);background:white;border-radius:12px}
+.stat{padding:18px 22px;min-width:0}.stat+.stat{border-left:1px solid var(--line)}
+.stat b{display:block;font-size:25px;font-weight:640;letter-spacing:-.7px;line-height:1.5;overflow-wrap:anywhere}.stat:first-child b{color:var(--mint)}
+.stat span{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+section{border:1px solid var(--line);border-radius:12px;background:white;margin:15px 0;overflow:hidden}
+.pad{padding:20px 22px}.filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+select,input{font:inherit;font-size:14px;border:1px solid #c8d3da;border-radius:7px;padding:8px 11px;background:white;color:var(--ink);max-width:100%}input{width:162px}
+.table{overflow:auto;max-height:430px}table{width:100%;border-collapse:separate;border-spacing:0;font-size:14px;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+th,td{padding:12px 15px;border-top:1px solid #e6ebee}th{position:sticky;top:0;background:#f7fafb;font-size:12px;color:#49616e;z-index:1;font-weight:550}td:first-child,th:first-child{text-align:left;padding-left:22px}
+#rank tbody tr:hover,#rank tbody tr.active{background:#eff9f7}#rank tbody tr.active td:first-child{box-shadow:inset 3px 0 var(--mint)}#rank tbody tr{cursor:pointer}
+button{background:none;border:0;font:inherit;font-weight:600;padding:0;color:var(--ink);text-align:left;cursor:pointer}button:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+.pill{font-size:12px;font-weight:650;color:var(--fmt)}.bar{display:inline-block;height:7px;border-radius:4px;width:92px;background:#e9edf2;margin-right:10px;text-align:left;vertical-align:middle}
+.bar i{display:block;background:var(--fmt);height:100%;border-radius:4px}.num{display:inline-block;min-width:72px}
+#legend{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;font-weight:620}#chart{width:100%;display:block;overflow:visible}#chart text{font:12px system-ui;fill:#566e7c}
+details{padding:14px 22px;border-top:1px solid var(--line);font-size:14px}summary{cursor:pointer;font-weight:550}footer{padding:4px 0 36px}footer b{color:var(--ink)}
+.empty{padding:26px;text-align:center;color:var(--muted)}[hidden]{display:none!important}
+@media(max-width:670px){main,header>div{padding-inline:14px}.pad,.stat{padding:15px}.stats{grid-template-columns:1fr 1fr}.stat:first-child{grid-column:1/-1;border-bottom:1px solid var(--line)}.stat:nth-child(2){border-left:none}.stat b{font-size:20px}.stat small{font-size:12px}header small{display:none}.bar{width:48px}.intro{padding-top:24px}.filters input{width:100%}}
+</style>
+<header><div><div class="logo"><div class="mark"><i></i><i></i><i></i></div>PrecisionScope</div><small>Paired probes · Offline report</small></div></header>
+<main>
+<div class="intro"><div class="eyebrow" id="source"></div><h1>How much did the gradients change?</h1><p id="config"></p></div>
+<div class="stats" id="stats"></div>
+<section>
+<div class="pad row"><div><h2>Layer sensitivity</h2><p class="note">Select a row to inspect the same layer across formats.</p></div>
+<div class="filters"><input id="query" type="search" placeholder="Find layer…" aria-label="Find layer">
+<select id="format" aria-label="Test format"><option value="">All formats</option></select>
+<select id="order" aria-label="Rank by"><option value="rel">Mean gradient change</option><option value="delta">Mean |Δ loss|</option><option value="peak">Peak gradient change</option></select></div></div>
+<div class="table"><table id="rank"><thead><tr><th>Layer input</th><th>Test</th><th>Mean ‖Δg‖ / ‖g‖</th><th>Peak ‖Δg‖ / ‖g‖</th><th>Mean |Δ loss|</th><th>Valid / seen</th><th>Support changes</th></tr></thead><tbody></tbody></table><div id="empty" class="empty" hidden>No matching layers. Change the filters above.</div></div>
+</section>
+<section id="detail">
+<div class="pad"><div class="row"><h2 id="target"></h2><select id="metric" aria-label="Chart metric"><option value="grad_rel_l2">Relative gradient change</option><option value="loss_delta">Signed loss change</option><option value="grad_cosine">Gradient cosine</option><option value="activation_rel_l2">Activation rounding error</option><option value="zeroed_fraction">New zeros / nonzero inputs</option></select></div>
+<div id="legend"></div>
+<svg id="chart" role="img" aria-label="Probe values by checkpoint"></svg>
+<p class="note">Horizontal axis shows checkpoint step. Gaps mark missing or undefined measurements. Hover over a point for its value.</p></div>
+<details><summary>Inspect individual measurements</summary>
+<div class="table"><table id="raw"><thead><tr><th>Step</th><th>Test</th><th>Ref loss</th><th>Δ loss</th><th>‖Δg‖ / ‖g‖</th><th>Cosine</th><th>New zeros</th><th>Largest contributor to ‖Δg‖²</th><th>Ref only / test only</th></tr></thead><tbody></tbody></table></div></details>
+</section>
+<footer><p><b>Reading the report.</b> Each probe rounds the input of the named module(s) and compares the loss and all trainable gradients with the reference at the same weights and batch. The largest mean is a local sensitivity observation. It does not establish long-run instability or speedup.</p>
+<p>‖Δg‖ / ‖g‖ uses the reference gradient norm. The mean excludes undefined ratios (—). Support changes count checkpoints where some parameters received a gradient in just one pass. Missing gradients contribute zero on the union of active parameters. Each activation error compares a test input with its own rounded value.</p>
+<p id="versions"></p></footer>
+</main>
+<script type="application/json" id="data">__REPORT_DATA__</script>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const {meta:m,rows}=JSON.parse($('data').textContent);
+const colors={bf16:'#03796c',e4m3fn:'#405bc5',e5m2:'#b14b17'};
+const formats=[...new Set(rows.map(r=>r.format))];
+const steps=[...new Set(rows.map(r=>r.step))].sort((a,b)=>a-b);
+const fmt=f=>f.toUpperCase(), num=(v,d=4)=>v==null?'—':Math.abs(v)>0&&Math.abs(v)<1e-4?v.toExponential(2):Number(v.toPrecision(d)).toString();
+const pct=v=>v==null?'—':num(100*v,4)+'%';
+const mean=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:null;
+function el(parent,tag,txt,cls){const n=document.createElement(tag);if(txt!=null)n.textContent=txt;if(cls)n.className=cls;parent.append(n);return n}
+function stat(title,value,desc){const n=el($('stats'),'div',null,'stat');el(n,'small',title);el(n,'b',value);el(n,'span',desc)}
+const byTarget=new Map();
+for(const row of rows){
+  if(!byTarget.has(row.target))byTarget.set(row.target,new Map());
+  const map=byTarget.get(row.target);
+  if(!map.has(row.format))map.set(row.format,new Map());
+  map.get(row.format).set(row.step,row);
+}
+const groups=[];
+for(const [target,map] of byTarget)for(const [format,points] of map){
+  const a=[...points.values()],v=a.map(x=>x.grad_rel_l2).filter(x=>x!=null);
+  groups.push({target,format,rel:mean(v),peak:v.length?v.reduce((a,b)=>Math.max(a,b)):null,
+    delta:mean(a.map(x=>Math.abs(x.loss_delta))),valid:v.length,seen:a.length,
+    changes:a.filter(x=>x.ref_only.length+x.test_only.length).length});
+}
+const desc=k=>(a,b)=>(b[k]??-1)-(a[k]??-1)||a.target.localeCompare(b.target)||a.format.localeCompare(b.format);
+groups.sort(desc('rel'));
+const first=groups[0];let selected=first;
+$('source').textContent=[m.source||'Custom probe',m.model].join('   /   ');
+$('config').textContent=[fmt(m.reference)+' activation reference',m.scope==='joint'?'Joint intervention':'One layer at a time',m.scaling==='row'?'Per-row FP8 scaling':'Per-tensor FP8 scaling','Seed '+m.seed].join('   ·   ');
+$('versions').textContent=[m.precisionscope&&'PrecisionScope '+m.precisionscope,m.torch&&'PyTorch '+m.torch,m.device,m.optimizer&&m.optimizer+' • '+m.updates+' FP32 updates'].filter(Boolean).join('   /   ');
+stat('Largest mean gradient change',pct(first.rel),first.rel==null?'No defined ratios':first.target+' · '+fmt(first.format));
+stat('Paired observations',rows.length,byTarget.size+' intervention(s) · '+formats.length+' format(s)');
+stat('Checkpoints',steps.length,'Step '+steps[0]+' – '+steps[steps.length-1]);
+for(const f of formats)$('format').add(new Option(fmt(f),f));
+function paint(){
+  const q=$('query').value.toLowerCase(),f=$('format').value,k=$('order').value;
+  const list=groups.filter(g=>(!f||g.format===f)&&g.target.toLowerCase().includes(q)).sort(desc(k));
+  const body=$('rank').tBodies[0];body.replaceChildren();
+  $('empty').hidden=list.length>0;$('detail').hidden=!list.length;
+  if(!list.length)return;
+  if(!list.includes(selected))selected=list[0];
+  const top=list.reduce((mx,g)=>Math.max(mx,g.rel||0),0);
+  for(const g of list){
+    const tr=el(body,'tr');tr.style.setProperty('--fmt',colors[g.format]);
+    const btn=el(el(tr,'td'),'button',g.target);
+    btn.setAttribute('aria-label',g.target+' '+fmt(g.format));
+    const setActive=()=>{tr.classList.toggle('active',selected===g);btn.setAttribute('aria-pressed',String(selected===g))};
+    setActive();tr.onclick=()=>{const old=body.querySelector('.active');if(old){old.classList.remove('active');old.querySelector('button').setAttribute('aria-pressed','false')}selected=g;setActive();plot()};
+    el(tr,'td',fmt(g.format),'pill');
+    const c=el(tr,'td');el(el(c,'span',null,'bar'),'i').style.width=(top?100*g.rel/top:0)+'%';
+    el(c,'span',pct(g.rel),'num');el(tr,'td',pct(g.peak));el(tr,'td',num(g.delta));el(tr,'td',g.valid+' / '+g.seen);el(tr,'td',g.changes);
+  }
+  plot();
+}
+function plot(){
+  const map=byTarget.get(selected.target),k=$('metric').value;
+  const display=['grad_rel_l2','activation_rel_l2','zeroed_fraction'].includes(k)?pct:num;
+  $('target').textContent=selected.target;$('legend').replaceChildren();
+  const svg=$('chart');svg.replaceChildren();
+  const W=Math.max(340,svg.clientWidth),H=245,L=79,R=26,T=25,B=34;
+  svg.setAttribute('viewBox','0 0 '+W+' '+H);
+  const a=[...map.values()].flatMap(p=>[...p.values()]).sort((x,y)=>x.step-y.step);
+  const vals=a.map(r=>r[k]).filter(v=>v!=null);
+  let lo=vals.reduce((x,y)=>Math.min(x,y),k==='grad_cosine'?1:0);
+  let hi=vals.reduce((x,y)=>Math.max(x,y),k==='grad_cosine'?1:0);
+  if(hi===lo){if(k==='grad_cosine')lo-=0.01;else hi+=1}
+  const x=s=>steps.length===1?(W+L-R)/2:L+(s-steps[0])/(steps[steps.length-1]-steps[0])*(W-L-R);
+  const y=v=>T+(hi-v)/(hi-lo)*(H-B-T);
+  function add(tag,attrs,txt,parent=svg){const e=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [key,v]of Object.entries(attrs))e.setAttribute(key,v);if(txt!=null)e.textContent=txt;parent.append(e);return e}
+  for(let i=0;i<=4&&vals.length;i++){const v=lo+(hi-lo)*i/4;add('line',{x1:L,y1:y(v),x2:W-R,y2:y(v),stroke:'#e5ebef'});add('text',{x:L-10,y:y(v)+4,'text-anchor':'end'},display(v,7))}
+  let previous=-100;
+  for(const s of steps){if(x(s)-previous>48){add('text',{x:x(s),y:H-9,'text-anchor':'middle'},s);previous=x(s)}}
+  for(const [f,points]of map){
+    el($('legend'),'span','● '+fmt(f)).style.color=colors[f];
+    let path='',started=false;
+    for(const s of steps){
+      const v=points.get(s)?.[k];if(v==null){started=false;continue}
+      path+=(started?'L':'M')+x(s)+','+y(v);started=true;
+    }
+    add('path',{d:path,stroke:colors[f],'stroke-width':2.2,fill:'none','stroke-linejoin':'round'});
+    for(const [s,r] of points){if(r[k]==null)continue;const c=add('circle',{cx:x(s),cy:y(r[k]),r:steps.length>100?1.6:3.8,fill:colors[f],stroke:'#fff','stroke-width':1});add('title',{},fmt(f)+' · step '+s+' · '+display(r[k],8),c)}
+  }
+  if(!vals.length)add('text',{x:W/2,y:H/2,'text-anchor':'middle'},'No defined values');
+  const raw=$('raw').tBodies[0];raw.replaceChildren();
+  for(const r of a){const tr=el(raw,'tr');for(const v of [r.step,fmt(r.format),num(r.loss_ref),num(r.loss_delta),pct(r.grad_rel_l2),num(r.grad_cosine,7),pct(r.zeroed_fraction),r.top_param?r.top_param+' · '+pct(r.top_share):'—',[r.ref_only.join(', ')||'—',r.test_only.join(', ')||'—'].join(' / ')])el(tr,'td',v)}
+}
+$('query').oninput=paint;$('format').onchange=$('order').onchange=paint;$('metric').onchange=plot;
+window.addEventListener('resize',()=>{if(!$('detail').hidden)plot()});paint();
+</script>
+</html>

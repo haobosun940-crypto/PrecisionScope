@@ -1,0 +1,7 @@
+include README.zh-CN.md CONTRIBUTING.md
+recursive-include docs *.md *.svg
+recursive-include examples *.py *.json *.html *.csv
+recursive-include scripts *.py *.sh
+recursive-include macos *.swift *.sh *.plist *.md
+prune macos/.build
+prune macos/dist

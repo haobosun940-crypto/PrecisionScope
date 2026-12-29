@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "precisionscope"
+version = "0.1.0"
+description = "Measure how rounding individual PyTorch layer inputs changes loss and gradients."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["torch>=2.4"]
+authors = [{name = "PrecisionScope contributors"}]
+keywords = ["pytorch", "fp8", "bf16", "quantization", "gradients"]
+
+[project.urls]
+Homepage = "https://github.com/haobosun940-crypto/PrecisionScope"
+Issues = "https://github.com/haobosun940-crypto/PrecisionScope/issues"
+
+[project.scripts]
+precisionscope = "precisionscope.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+precisionscope = ["*.html"]
+
+[tool.ruff]
+line-length = 100
